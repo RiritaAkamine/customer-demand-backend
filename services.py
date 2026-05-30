@@ -2,8 +2,11 @@ import io
 import numpy as np
 from scipy.io import wavfile
 import librosa
-from deepface import DeepFace
+import cv2
+from fer import FER
 
+# FER検出器（起動時に一度だけ初期化）
+_detector = FER(mtcnn=False)
 
 # ---------------------------------------------------------------------------
 # 感情マップ（英語キー → 日本語ラベル）
@@ -19,51 +22,53 @@ EMOTION_MAP = {
 }
 
 # ---------------------------------------------------------------------------
-# 顔・感情解析
+# 顔・感情解析（DeepFace → fer に差し替え）
 # ---------------------------------------------------------------------------
 
 def analyze_face_emotion(frame: np.ndarray) -> tuple[dict, str]:
     try:
-        result = DeepFace.analyze(
-            frame,
-            actions=["emotion"],
-            enforce_detection=False,
-            silent=True,
-        )
-        if isinstance(result, list):
-            result = result[0]
-        return result["emotion"], result["dominant_emotion"]
+        results = _detector.detect_emotions(frame)
+        if not results:
+            return {"neutral": 100.0}, "neutral"
+
+        emotions = results[0]["emotions"]
+
+        # fer のスコアは 0.0〜1.0 なので 0〜100 にスケール（DeepFaceと同じ形式に統一）
+        scaled = {k: float(v) * 100.0 for k, v in emotions.items()}
+
+        dominant = max(scaled, key=scaled.get)
+        return scaled, dominant
     except Exception as exc:
-        print(f"[DeepFace] 解析エラー: {exc}")
+        print(f"[FER] 解析エラー: {exc}")
         return {"neutral": 100.0}, "neutral"
 
 
 def calculate_live_interest(scores: dict) -> float:
     """
-    顧客の関心度を 0〜100% でスコアリングする。
+    全7感情のスコアをもとに関心度を 0〜100% でスコアリング。
 
-    DeepFace の各感情スコアは 0〜100 の値（合計が概ね100になる割合）であるため、
-    加算前に 0.0〜1.0 の比率へ正規化し、係数を乗じることで
-    結果が 0〜100% の範囲に収まるよう設計している。
-
-    重み付けの根拠（レジ前でのディスカウント提案を想定）:
-    - 基準値: 50%（真顔・ニュートラルな状態）
-    - 驚き (surprise × 0.60): 提案へのフックを示す最重要シグナルとして最高係数
-    - 笑顔  (happy   × 0.50): 好意的な受容を示すが、驚きより控えめに評価
-    - 不快  (angry   × 0.50): 拒絶・クレームリスクとして減点
-
-    理論上の範囲:
-    - 上限: 50 + (1.0 × 50) + (1.0 × 60) − 0        = 160（クリップ → 100）
-    - 下限: 50 + 0           + 0           − (1.0 × 50) =   0（クリップ →   0）
-    各係数の入力は 0.0〜1.0 に正規化済みのため、
-    surprise が 100% なら +60、happy が 100% なら +50、angry が 100% なら −50 となる。
-    max/min で [0, 100] にクリッピングして安全性を担保。
+    重み付け:
+    - 基準値: 50%
+    - 驚き   (surprise × 0.60): 提案へのフックとして最重要
+    - 笑顔   (happy    × 0.50): 好意的な受容
+    - 恐怖   (fear     × 0.20): 強引すぎるアプローチのサイン・軽減点
+    - 嫌悪   (disgust  × 0.30): 拒絶感・減点
+    - 不快   (angry    × 0.50): 明確な拒絶・最大減点
     """
-    happy   = scores.get("happy", 0.0)   / 100.0
-    surprise = scores.get("surprise", 0.0) / 100.0
-    angry   = scores.get("angry", 0.0)   / 100.0
+    happy    = scores.get("happy",   0.0) / 100.0
+    surprise = scores.get("surprise",0.0) / 100.0
+    angry    = scores.get("angry",   0.0) / 100.0
+    fear     = scores.get("fear",    0.0) / 100.0
+    disgust  = scores.get("disgust", 0.0) / 100.0
 
-    raw = 50.0 + (happy * 50.0) + (surprise * 60.0) - (angry * 50.0)
+    raw = (
+        50.0
+        + (happy    * 50.0)
+        + (surprise * 60.0)
+        - (angry    * 50.0)
+        - (fear     * 20.0)
+        - (disgust  * 30.0)
+    )
     return max(0.0, min(100.0, raw))
 
 
@@ -118,11 +123,13 @@ def build_metrics_summary(
             voice_status = f"talking(RMS:{rms:.3f},Pitch:{pitch:.0f}Hz)"
     return (
         f"FaceMain:{current_emotion},"
-        f"H:{emotion_scores.get('happy', 0):.0f},"
-        f"N:{emotion_scores.get('neutral', 0):.0f},"
-        f"S:{emotion_scores.get('sad', 0):.0f},"
-        f"A:{emotion_scores.get('angry', 0):.0f},"
-        f"Surp:{emotion_scores.get('surprise', 0):.0f},"
+        f"Happy:{emotion_scores.get('happy',    0):.0f},"
+        f"Neutral:{emotion_scores.get('neutral', 0):.0f},"
+        f"Sad:{emotion_scores.get('sad',     0):.0f},"
+        f"Angry:{emotion_scores.get('angry',   0):.0f},"
+        f"Surprise:{emotion_scores.get('surprise',0):.0f},"
+        f"Fear:{emotion_scores.get('fear',    0):.0f},"
+        f"Disgust:{emotion_scores.get('disgust', 0):.0f},"
         f"Voice:{voice_status}"
     )
 
@@ -130,6 +137,8 @@ def build_metrics_summary(
 SYSTEM_PROMPT = (
     "You are a polite retail sales assistant AI. Analyze customer metrics at a cash register "
     "where the clerk just offered a smartphone/internet discount.\n"
+    "You receive ALL 7 emotion scores (Happy/Neutral/Sad/Angry/Surprise/Fear/Disgust) "
+    "plus voice activity. Use ALL of them holistically to judge the customer's intent.\n"
     "Output exactly 2 lines in Japanese (Desu/Masu form). No markdown, no notes.\n"
     "Line 1: 【判断: <脈あり(前向きにご興味ありです) or 脈なし(次の案内は不要のご様子です) "
     "or 様子見(冷静にご検討中されています)>】\n"
